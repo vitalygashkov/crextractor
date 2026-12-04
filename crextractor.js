@@ -1,52 +1,100 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { readdir, readFile, writeFile, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { download } from 'molnia';
+import { mkdtemp, open, readdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { createWriteStream, existsSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
-const downloadMobileApk = async () => {
-  const url = 'https://api.qqaoop.com/v11/apps/com.crunchyroll.crunchyroid/download?userId=1';
-  const filepath = join(process.cwd(), 'crunchyroll.apk');
-  await download(url, {
-    output: filepath,
-    onError: (error) => console.error(error),
-  });
-  return filepath;
-};
+const PACKAGE_NAME = 'com.crunchyroll.crunchyroid';
+const APTOIDE_API_BASE_URL = 'https://ws75.aptoide.com/api/7';
+const TV_FEATURE = 'android.software.leanback';
+const ZIP_SIGNATURE = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
-const downloadTvApk = async () => {
-  const searchParams = new URLSearchParams();
-  searchParams.append('query', 'crunchyroll');
-  searchParams.append('cdn', 'web');
-  searchParams.append('q', 'bXlDUFU9YXJtNjQtdjhhLGFybWVhYmktdjdhLGFybWVhYmkmbGVhbmJhY2s9MA');
-  searchParams.append('aab', '1');
-  const searchUrl = `https://ws2-cache.aptoide.com/api/7/apps/search?${searchParams.toString()}`;
-  const searchResults = await fetch(searchUrl).then((r) => r.json());
-  const id = searchResults.datalist?.list?.[0]?.id;
-  if (!id) {
-    console.error('Unable to find ID for TV APK');
-    return;
-  }
-  const source = 'https://webservices.aptoide.com/webservices/3/getApkInfo';
-  const body = new FormData();
-  body.append('identif', `id:${id}`);
-  body.append('mode', 'json');
-  const response = await fetch(source, { method: 'POST', body });
-  const json = await response.json();
-  const url = json.apk.path;
-  const filepath = join(process.cwd(), 'crunchyroll.apk');
-  await download(url, {
-    output: filepath,
-    onError: (error) => console.error(error),
-  });
-  return filepath;
-};
-
-const decompileApk = (apkPath) => {
+const isZipFile = async (filepath) => {
+  const fileHandle = await open(filepath, 'r');
   try {
-    execSync(`jadx ${apkPath}`, { stdio: 'inherit' });
-  } catch (error) {}
-  return apkPath.replace('.xapk', '').replace('.apk', '');
+    const header = Buffer.alloc(ZIP_SIGNATURE.length);
+    const { bytesRead } = await fileHandle.read(header, 0, header.length, 0);
+    return bytesRead === header.length && header.equals(ZIP_SIGNATURE);
+  } finally {
+    await fileHandle.close();
+  }
+};
+
+const findApkUrl = async (target) => {
+  const isTvTarget = target === 'tv';
+  const versionsParams = new URLSearchParams({
+    package_name: PACKAGE_NAME,
+    aab: '1',
+    limit: '50',
+  });
+  const versionsUrl = `${APTOIDE_API_BASE_URL}/listAppVersions?${versionsParams.toString()}`;
+  const versionsResponse = await fetch(versionsUrl);
+  if (!versionsResponse.ok) {
+    throw new Error(`Failed to fetch Aptoide versions (${versionsResponse.status})`);
+  }
+  const versionsData = await versionsResponse.json();
+  const candidates = (versionsData.list ?? [])
+    .filter((item) => item.file?.malware?.rank === 'TRUSTED')
+    .sort((a, b) => (b.file?.vercode ?? 0) - (a.file?.vercode ?? 0));
+
+  for (const candidate of candidates) {
+    const metaParams = new URLSearchParams({ app_id: String(candidate.id) });
+    const metaUrl = `${APTOIDE_API_BASE_URL}/app/getMeta?${metaParams.toString()}`;
+    const metaResponse = await fetch(metaUrl);
+    if (!metaResponse.ok) continue;
+
+    const metaData = await metaResponse.json();
+    const file = metaData.data?.file;
+    if (!file?.path) continue;
+
+    const features = file.used_features ?? [];
+    const isTvApk = features.includes(TV_FEATURE);
+    if (isTvApk === isTvTarget) {
+      return file.path;
+    }
+  }
+
+  throw new Error(`Unable to find ${target} APK on Aptoide`);
+};
+
+const downloadApk = async (target) => {
+  const url = await findApkUrl(target);
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download APK (${response.status})`);
+  }
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('text/html')) {
+    throw new Error(`Unexpected APK content type (${contentType})`);
+  }
+  if (!response.body) {
+    throw new Error('Empty APK response body');
+  }
+
+  const filepath = join(process.cwd(), 'crunchyroll.apk');
+  await rm(filepath, { force: true });
+  try {
+    await pipeline(Readable.fromWeb(response.body), createWriteStream(filepath));
+    const hasZipSignature = await isZipFile(filepath);
+    if (!hasZipSignature) {
+      throw new Error('Downloaded file is not a valid APK archive');
+    }
+  } catch (error) {
+    await rm(filepath, { force: true });
+    throw error;
+  }
+
+  return filepath;
+};
+
+const decompileApk = async (apkPath) => {
+  const defaultDir = apkPath.replace(/\.(xapk|apk)$/, '');
+  const decompiledDir = existsSync(defaultDir) ? await mkdtemp(`${defaultDir}-`) : defaultDir;
+  try {
+    execFileSync('jadx', ['-d', decompiledDir, apkPath], { stdio: 'inherit' });
+  } catch {}
+  return decompiledDir;
 };
 
 const findConfigurationImpl = async (sourcesDir) => {
@@ -116,15 +164,10 @@ const parseVersion = async (decompiledDir) => {
 
 const extract = async ({ target = 'mobile', output, cleanup = false } = {}) => {
   console.log('Downloading APK...');
-  const apkPath = target === 'tv' ? await downloadTvApk() : await downloadMobileApk();
-
-  if (!existsSync(apkPath)) {
-    console.error('Unable to find APK (possibly a download error)');
-    return;
-  }
+  const apkPath = await downloadApk(target);
 
   console.log('Decompiling APK...');
-  const decompiledDir = decompileApk(apkPath);
+  const decompiledDir = await decompileApk(apkPath);
 
   console.log('Parsing version...');
   const version = await parseVersion(decompiledDir);
