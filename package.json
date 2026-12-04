@@ -45,9 +45,6 @@
     "extract:tv": "node bin/cli.js --target tv --output ./credentials.tv.json",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "dependencies": {
-    "molnia": "^0.1.7"
-  },
   "devDependencies": {
     "oxfmt": "^0.28.0",
     "typescript": "^5.9.3"
